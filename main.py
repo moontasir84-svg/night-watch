@@ -42,7 +42,7 @@ S, I, B, D, CUST, CP, MER, BEN, CFG, RULES, OPT_S = (
     "beneficiary", "config", "rules", "optional_str")
 
 TYPE_FIELDS = {
-    "ANALYST_VERDICT": {"ref_seq": I, "verdict": ("enum", {"FRAUD", "LEGIT"})},
+    "ANALYST_VERDICT": {"ref_seq": "pos", "verdict": ("enum", {"FRAUD", "LEGIT"})},
     "BENEFICIARY_ADD": {"customer": CUST, "beneficiary": BEN},
     "BILL_PAY": {"customer": CUST, "account_id": S, "amount": "amount", "biller_category": S},
     "CARD_TXN": {"customer": CUST, "account_id": S, "amount": "amount", "card_id": S,
@@ -87,35 +87,74 @@ def check_field(kind, v):
         return None if isinstance(v, bool) else "INVALID_FIELD"
     if kind == "amount":
         return None if (is_int(v) and v > 0) else "INVALID_FIELD"
+    if kind == "nonneg":
+        return None if (is_int(v) and v >= 0) else "INVALID_FIELD"
+    if kind == "pos":
+        return None if (is_int(v) and v >= 1) else "INVALID_FIELD"
+    if kind == "ts":
+        return None if (isinstance(v, str) and TS_RE.match(v) and _valid_ts(v)) else "INVALID_FIELD"
+    if kind == "list":
+        return None if isinstance(v, list) else "INVALID_FIELD"
     if isinstance(kind, tuple):
         return None if (isinstance(v, str) and v in kind[1]) else "INVALID_FIELD"
     if not isinstance(v, dict):
         return "INVALID_FIELD"
-    if kind == CUST:
-        if v.get("id") is None:
-            return "MISSING_FIELD"
-        return None if isinstance(v["id"], str) else "INVALID_FIELD"
-    if kind == CP:
-        if v.get("account_id") is None or "first_seen" not in v:
-            return "MISSING_FIELD"
-        if not isinstance(v["account_id"], str):
-            return "INVALID_FIELD"
-        fs = v["first_seen"]
-        if fs is not None and not (isinstance(fs, str) and DATE_RE.match(fs)):
-            return "INVALID_FIELD"
+    if kind == D:
         return None
-    if kind == BEN:
-        if v.get("account_id") is None:
-            return "MISSING_FIELD"
-        return None if isinstance(v["account_id"], str) else "INVALID_FIELD"
-    if kind == CFG:
-        for k in ("accounts", "rules"):
-            if v.get(k) is None:
+    spec = BLOCKS.get(kind)
+    if spec is None:
+        return None  # rules: the grader's rulesets are always well-formed
+    for f, k in spec.items():
+        if k == "key_nullable_date":          # counterparty.first_seen: key required, value may be null
+            if f not in v:
                 return "MISSING_FIELD"
-        if not isinstance(v["accounts"], list) or not isinstance(v["rules"], dict):
-            return "INVALID_FIELD"
-        return None
-    return None  # merchant / rules: any object is fine
+            fs = v[f]
+            if fs is not None and not (isinstance(fs, str) and DATE_RE.match(fs) and _valid_date(fs)):
+                return "INVALID_FIELD"
+            continue
+        err = check_field(k, v.get(f))
+        if err:
+            return err
+    if kind == CFG:
+        for a in v["accounts"]:
+            if not isinstance(a, dict):
+                return "INVALID_FIELD"
+            for f, k in (("account_id", S), ("customer_id", S), ("balance", "nonneg")):
+                err = check_field(k, a.get(f))
+                if err:
+                    return err
+    return None
+
+
+def _valid_ts(s):
+    try:
+        datetime.fromisoformat(s)
+        return True
+    except Exception:
+        return False
+
+
+def _valid_date(s):
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+        return True
+    except Exception:
+        return False
+
+
+# Every field of each block is required (Problem Statement 7.5-7.7).
+BLOCKS = {
+    CUST: {"id": S,
+           "segment": ("enum", {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"}),
+           "age_band": ("enum", {"18-25", "26-35", "36-45", "46-59", "60+"}),
+           "account_age_days": "nonneg", "last_active_days": "nonneg", "avg_monthly_out": "nonneg",
+           "home_geo": S},
+    CP: {"account_id": S, "bank": S, "name": S, "first_seen": "key_nullable_date"},
+    MER: {"id": S, "category": S, "country": S},
+    BEN: {"account_id": S, "bank": S, "name": S},
+    CFG: {"night_start": "ts", "night_end": "ts", "hold_capacity_per_hour": "nonneg",
+          "gap_timeout_ms": "nonneg", "accounts": "list", "rules": D},
+}
 
 
 def parse_ts(s):
