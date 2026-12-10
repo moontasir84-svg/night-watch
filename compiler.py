@@ -222,6 +222,21 @@ async def _ask_llm(rules, deadline):
     raise RuntimeError(last_err or "no model answered in time")
 
 
+CHUNK = int(os.environ.get("COMPILE_CHUNK", "3"))
+
+
+async def _ask_with_retry(rules, deadline):
+    """Try all models; if Google is busy (429/5xx) wait a moment and try again, until the deadline."""
+    last = None
+    while deadline - time.monotonic() > 1.0:
+        try:
+            return await _ask_llm(rules, deadline)
+        except Exception as ex:
+            last = ex
+            await asyncio.sleep(0.4)
+    raise RuntimeError(f"gave up: {last}")
+
+
 async def compile_ruleset(ruleset):
     """Return sorted list of compiled enabled rules, or None if it cannot be compiled."""
     deadline = time.monotonic() + BUDGET_S
@@ -246,18 +261,20 @@ async def compile_ruleset(ruleset):
         for _, txt in todo:
             futs[txt] = loop.create_future()
             INFLIGHT[txt] = futs[txt]
+        chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
         try:
-            got = await _ask_llm(todo, deadline)
-            for rid, txt in todo:
-                CACHE[txt] = got[rid]
-                futs[txt].set_result(True)
+            answers = await asyncio.gather(*[_ask_with_retry(ch, deadline) for ch in chunks])
+            for ch, got in zip(chunks, answers):
+                for rid, txt in ch:
+                    CACHE[txt] = got[rid]
+                    futs[txt].set_result(True)
         except Exception as ex:
-            for f in futs.values():
-                if not f.done():
-                    f.set_result(False)
             print("compile failed:", ex)
             return None
         finally:
+            for f in futs.values():
+                if not f.done():
+                    f.set_result(False)
             for _, txt in todo:
                 INFLIGHT.pop(txt, None)
     for w in waits:

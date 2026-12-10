@@ -31,7 +31,7 @@ uvicorn main:app --reload
 ## Environment variables
 - `LLM_API_KEY` (required)
 - `LLM_BASE_URL` (default Gemini OpenAI-compatible endpoint)
-- `LLM_MODELS` (default `gemini-2.5-flash,gemini-2.5-flash-lite`, tried in order)
+- `LLM_MODELS` (default `gemini-3.5-flash,gemini-3.5-flash-lite`, tried in order)
 
 ## AI tools used
 - Claude (Anthropic) as a coding assistant: reading the specification, designing and writing the code.
