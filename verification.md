@@ -209,3 +209,25 @@ Measured locally (laptop-class CPU), HTTP through uvicorn:
 **Tests of the fix (simulated Gemini, run locally):** main model hangs → backup answers at 4.0 s; 503 → backup at once; key 1 out of quota → key 2. All earlier suites still pass (Night 0 7/7, ledger, 25 concurrent nights, 12/12 translation check, grader simulation 90/90).
 
 **Next:** after the redeploy, re-run `grader_sim.py` live.
+
+---
+
+## 11. Full test campaign on the final code
+
+Run locally on the exact repo code. Gemini is simulated at the network level, so the real compiler code runs, including its retries and fallbacks.
+
+**Result: 33/33 groups PASS** (one group = many checks; the grader simulation alone is 90 checks).
+
+| Kind | Checks | Result |
+|---|---|---|
+| Smoke | `/health` exact body; `/selftest`; official Night 0 7/7 (also re-run at the end) | PASS |
+| API | Empty body, `null`, `42`, string, array, broken JSON, invalid UTF-8 → 400 MALFORMED_JSON; text/plain content-type still parsed; GET /decide → 405; unknown path → 404 | PASS |
+| Regression | Grader simulation 90/90 through the real compiler | PASS |
+| Resilience | Grader simulation 90/90 with the main model **busy (503)**, **hanging**, **returning garbage**, and **key 1 out of quota**; both models down → 422 within 8 s, its duplicate → same 422, night continues on defaults | PASS |
+| Edge | 5 simultaneous SESSION_START copies; 6 simultaneous copies of one payment (debited once, identical answers); duplicate with a different `received_at`; extra unknown fields; amounts above 32 bits; 10 nights at once; `seq` = 10^30 | PASS |
+| Fuzz | 600 randomly corrupted events → no 5xx and no crash (583 × 400, 15 × 409, 2 × 200); still healthy afterwards | PASS |
+
+**Bugs found and fixed in this campaign:**
+
+1. **CRITICAL (crash): a huge `seq` (10^30) after a gap made the server try to record every skipped number, using up all memory.** That set was never used, so it was removed. Late copies are still detected by `seq < next_seq` (STALE_SEQ verified).
+2. **LOW (latency): the gap timer could wait up to 2× `gap_timeout_ms`.** Each gap now waits exactly 1.5 s from the moment it opens (measured 1.5 s).

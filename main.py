@@ -16,6 +16,7 @@ import asyncio
 import json
 import math
 import re
+import time
 import unicodedata
 from datetime import datetime, timezone, timedelta
 
@@ -451,9 +452,9 @@ class Session:
         self.pending = {}          # seq -> (event, future)
         self.futures = {}          # seq -> future (dispatched or pending)
         self.payloads = {}         # seq -> payload signature
-        self.given_up = set()
         self.queue = asyncio.Queue()
         self.gap_task = None
+        self.gap_for, self.gap_since = None, 0.0
         self.worker = asyncio.get_event_loop().create_task(self.run())
 
     def set_ruleset(self, ruleset, compiled):
@@ -463,32 +464,34 @@ class Session:
 
     # --- ordering ---
     def pump(self):
-        while self.next_seq in self.pending:
-            ev, fut = self.pending.pop(self.next_seq)
-            self.queue.put_nowait((ev, fut))
-            self.next_seq += 1
+        self._drain()
         if self.pending and self.gap_task is None:
             self.gap_task = asyncio.get_event_loop().create_task(self.gap_wait())
 
-    async def gap_wait(self):
-        try:
-            while self.pending:
-                waiting_for = self.next_seq
-                await asyncio.sleep(self.gap_ms / 1000.0)
-                if self.next_seq == waiting_for and self.pending and waiting_for not in self.pending:
-                    lowest = min(self.pending)
-                    for s in range(self.next_seq, lowest):
-                        self.given_up.add(s)
-                    self.next_seq = lowest
-                    self.gap_task_running_pump()
-        finally:
-            self.gap_task = None
-
-    def gap_task_running_pump(self):
+    def _drain(self):
+        """Dispatch every waiting event whose turn has come; note when a new gap opens."""
         while self.next_seq in self.pending:
             ev, fut = self.pending.pop(self.next_seq)
             self.queue.put_nowait((ev, fut))
             self.next_seq += 1
+        if self.pending and self.gap_for != self.next_seq:
+            self.gap_for = self.next_seq          # the seq we are now waiting for
+            self.gap_since = time.monotonic()     # ...since this moment
+
+    async def gap_wait(self):
+        """Give up a missing seq exactly gap_timeout_ms after its gap opened."""
+        try:
+            while self.pending:
+                wait = self.gap_since + self.gap_ms / 1000.0 - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                    continue
+                if self.next_seq not in self.pending:
+                    # give up every missing seq below the lowest waiting one (a later copy -> STALE_SEQ)
+                    self.next_seq = min(self.pending)
+                self._drain()
+        finally:
+            self.gap_task = None
 
     async def run(self):
         while True:
