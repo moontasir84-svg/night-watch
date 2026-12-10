@@ -21,7 +21,7 @@ BASE_URL = os.environ.get("LLM_BASE_URL",
                           "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 MODELS = [m.strip() for m in os.environ.get(
     "LLM_MODELS", "gemini-3.5-flash,gemini-3.5-flash-lite").split(",") if m.strip()]
-BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "7.0"))
+BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "7.2"))
 
 CACHE = {}       # rule text -> compiled {"when","then","stop"}
 INFLIGHT = {}    # rule text -> asyncio.Future (same text compiling for another night)
@@ -172,6 +172,20 @@ def _extract_json(text):
     return json.loads(text[start:end + 1])
 
 
+KEYS = [k for k in [API_KEY] + [os.environ.get(f"LLM_API_KEY_{n}", "") for n in range(2, 6)] if k]
+PER_TRY_S = float(os.environ.get("LLM_PER_TRY_S", "4.0"))
+COOLDOWN_S = 60.0
+_cool = {}  # (model, key index) -> time until which it is skipped (busy / rate-limited / slow)
+
+
+def _attempts():
+    """Every (model, key) pair, ones that are not cooling down first, in configured order."""
+    # switch model first (overload / slowness is model-wide), then key (quota is per key)
+    pairs = [(m, k) for k in range(len(KEYS) or 1) for m in MODELS]
+    now = time.monotonic()
+    return [p for p in pairs if _cool.get(p, 0) <= now] + [p for p in pairs if _cool.get(p, 0) > now]
+
+
 async def _ask_llm(rules, deadline):
     """rules: list of (id, text). Returns {id: compiled} for the ones that came back valid."""
     global _client
@@ -179,10 +193,14 @@ async def _ask_llm(rules, deadline):
         _client = httpx.AsyncClient()
     user = "Compile these rules:\n" + json.dumps([{"id": i, "text": t} for i, t in rules], ensure_ascii=False)
     last_err = None
-    for model in MODELS:
+    tries = _attempts()
+    for n, (model, ki) in enumerate(tries):
         left = deadline - time.monotonic()
         if left < 0.8:
             break
+        # leave time for a backup attempt, unless this is the last one
+        limit = left if n == len(tries) - 1 else min(left, PER_TRY_S)
+        key = KEYS[ki] if KEYS else ""
         body = {"model": model, "temperature": 0,
                 "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                              {"role": "user", "content": user}]}
@@ -191,20 +209,22 @@ async def _ask_llm(rules, deadline):
         elif "gemini-3" in model:
             body["reasoning_effort"] = os.environ.get("LLM_REASONING", "low")  # light thinking: fast
         try:
-            r = await _client.post(f"{BASE_URL}/chat/completions", json=body, timeout=left,
-                                   headers={"Authorization": f"Bearer {API_KEY}"})
+            r = await asyncio.wait_for(_client.post(f"{BASE_URL}/chat/completions", json=body, timeout=limit,
+                                                    headers={"Authorization": f"Bearer {key}"}), limit)
             if r.status_code == 400 and "reasoning_effort" in body:
                 body.pop("reasoning_effort")
                 left = deadline - time.monotonic()
-                r = await _client.post(f"{BASE_URL}/chat/completions", json=body, timeout=max(left, 0.5),
-                                       headers={"Authorization": f"Bearer {API_KEY}"})
-            if r.status_code == 404:
-                last_err = f"{model}: HTTP 404 (model not available)"
-                print("LLM error", last_err, r.text[:300])
-                continue
+                lim2 = max(min(left, limit), 0.5)
+                r = await asyncio.wait_for(_client.post(f"{BASE_URL}/chat/completions", json=body, timeout=lim2,
+                                                        headers={"Authorization": f"Bearer {key}"}), lim2)
             if r.status_code != 200:
-                last_err = f"{model}: HTTP {r.status_code} {r.text[:200]}"
+                last_err = f"{model}/key{ki + 1}: HTTP {r.status_code} {r.text[:200]}"
                 print("LLM error", last_err)
+                if r.status_code == 429:  # this key's quota
+                    _cool[(model, ki)] = time.monotonic() + COOLDOWN_S
+                elif r.status_code in (404, 500, 502, 503, 504):  # the model itself is busy / gone
+                    for k in range(len(KEYS) or 1):
+                        _cool[(model, k)] = time.monotonic() + (3600 if r.status_code == 404 else COOLDOWN_S)
                 continue
             data = _extract_json(r.json()["choices"][0]["message"]["content"])
             out = {}
@@ -215,10 +235,12 @@ async def _ask_llm(rules, deadline):
             if all(i in out for i, _ in rules):
                 return out
             last_err = f"{model}: incomplete answer"
-            print("LLM incomplete", data)
+            print("LLM incomplete", json.dumps(data)[:500])
         except Exception as ex:
-            last_err = f"{model}: {ex!r}"
+            last_err = f"{model}/key{ki + 1}: {ex!r}"
             print("LLM exception", last_err)
+            for k in range(len(KEYS) or 1):  # slow / no answer: try the other model first next time
+                _cool[(model, k)] = time.monotonic() + COOLDOWN_S
     raise RuntimeError(last_err or "no model answered in time")
 
 
